@@ -13,6 +13,7 @@ import (
 	"github.com/dtm-labs/dtm/client/dtmcli/dtmimp"
 	"github.com/dtm-labs/dtm/client/dtmgrpc"
 	"github.com/dtm-labs/dtm/client/dtmgrpc/dtmgimp"
+	"github.com/dtm-labs/dtm/dtmsvr/storage"
 	"github.com/dtm-labs/dtm/dtmutil"
 	"github.com/dtm-labs/dtmdriver"
 	"github.com/dtm-labs/logger"
@@ -109,15 +110,70 @@ func (t *TransGlobal) changeBranchStatus(b *TransBranch, status string, branchPo
 	}
 }
 
-func (t *TransGlobal) isTimeout() bool {
-	timeout := t.TimeoutToFail
-	if t.TimeoutToFail == 0 && t.TransType != "saga" {
-		timeout = conf.TimeoutToFail
+// timeoutToFail returns the effective timeout seconds. the trans's own
+// TimeoutToFail wins; when it is zero, tcc/xa/msg fall back to the global
+// config while saga keeps zero (meaning never timing out).
+func (t *TransGlobal) timeoutToFail() int64 {
+	if t.TimeoutToFail != 0 || t.TransType == "saga" {
+		return t.TimeoutToFail
 	}
+	return conf.TimeoutToFail
+}
+
+// timeoutRollbackReason is the shared rollback reason for timeout, so that
+// the submit entry and the cron entry write the same effective seconds.
+func (t *TransGlobal) timeoutRollbackReason() string {
+	return fmt.Sprintf("Timeout after %d seconds", t.timeoutToFail())
+}
+
+func (t *TransGlobal) isTimeout() bool {
+	timeout := t.timeoutToFail()
 	if timeout == 0 {
 		return false
 	}
 	return time.Since(*t.CreateTime)+NowForwardDuration >= time.Duration(timeout)*time.Second
+}
+
+// changeStatusWithAdjudication moves the global status with compare-and-swap.
+// When the CAS loses, it re-reads the global trans and adjudicates:
+//   - stored status already equals the target: idempotent success, the fresh
+//     re-read object is returned with moved=false;
+//   - stored status is anything else: the fresh object is returned together
+//     with an error wrapping dtmcli.ErrFailure and carrying the current status.
+//
+// A lost CAS leaves the receiver t mutated (ChangeGlobalStatus rewrites its
+// Status, and changeStatus may have rewritten FinishTime/RollbackTime/
+// RollbackReason before the comparison), so callers MUST NOT write t back to
+// storage after a loss; use the returned fresh object instead.
+func (t *TransGlobal) changeStatusWithAdjudication(target string, opts ...changeStatusOption) (fresh *TransGlobal, moved bool, rerr error) {
+	// recover locally instead of dtmimp.CatchP: a lost compare-and-swap is an
+	// expected race outcome and must not surface as an error-level panic log.
+	var casErr error
+	func() {
+		defer func() {
+			if x := recover(); x != nil {
+				if e, ok := x.(error); ok {
+					casErr = e
+				} else {
+					casErr = fmt.Errorf("%v", x)
+				}
+			}
+		}()
+		t.changeStatus(target, opts...)
+	}()
+	if casErr == nil {
+		return t, true, nil
+	}
+	if !errors.Is(casErr, storage.ErrNotFound) {
+		panic(casErr)
+	}
+	dbt := GetTransGlobal(t.Gid)
+	if dbt.Status == target {
+		logger.Debugf("changeStatus to %s already done for %s, treat as idempotent", target, dbt.Gid)
+		return dbt, false, nil
+	}
+	return dbt, false, dtmcli.ErrorMessage2Error(
+		fmt.Sprintf("current status '%s'", dbt.Status), dtmcli.ErrFailure)
 }
 
 func (t *TransGlobal) needDelay(delay uint64) bool {

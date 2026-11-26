@@ -2,7 +2,6 @@ package dtmsvr
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/dtm-labs/dtm/client/dtmcli"
 	"github.com/dtm-labs/dtm/client/dtmcli/dtmimp"
@@ -26,7 +25,15 @@ func (t *transTccProcessor) ProcessOnce(ctx context.Context, branches []TransBra
 		return nil
 	}
 	if t.Status == dtmcli.StatusPrepared && t.isTimeout() {
-		t.changeStatus(dtmcli.StatusAborting, withRollbackReason(fmt.Sprintf("Timeout after %d seconds", t.TimeoutToFail)))
+		fresh, moved, err := t.changeStatusWithAdjudication(
+			dtmcli.StatusAborting, withRollbackReason(t.timeoutRollbackReason()))
+		if err != nil || !moved {
+			// lost the compare-and-swap (e.g. submit moved it to submitted, or
+			// another cron round already moved it): abandon this round without
+			// touching storage through the stale receiver object.
+			logger.Debugf("tcc cron abandon this round: %s, moved: %t, err: %v", fresh.Gid, moved, err)
+			return nil
+		}
 	}
 	op := dtmimp.If(t.Status == dtmcli.StatusSubmitted, dtmimp.OpConfirm, dtmimp.OpCancel).(string)
 	for current := len(branches) - 1; current >= 0; current-- {
@@ -38,6 +45,11 @@ func (t *transTccProcessor) ProcessOnce(ctx context.Context, branches []TransBra
 			}
 		}
 	}
-	t.changeStatus(dtmimp.If(t.Status == dtmcli.StatusSubmitted, dtmcli.StatusSucceed, dtmcli.StatusFailed).(string))
+	target := dtmimp.If(t.Status == dtmcli.StatusSubmitted, dtmcli.StatusSucceed, dtmcli.StatusFailed).(string)
+	fresh, moved, err := t.changeStatusWithAdjudication(target)
+	if err != nil || !moved {
+		logger.Debugf("tcc cron abandon terminal status: %s, moved: %t, err: %v", fresh.Gid, moved, err)
+		return nil
+	}
 	return nil
 }
